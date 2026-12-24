@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build inbound Illumio allow rules for ONE app from its blocked traffic.
+"""Build inbound Illumio allow rules for ONE app from its potentially blocked traffic.
 
   python3 app_flows_to_rules.py --app yelb --env Production
 
@@ -17,6 +17,7 @@ p.add_argument("--app", required=True, help="destination app label")
 p.add_argument("--env", required=True, help="destination env label")
 p.add_argument("--days", type=int, default=88, help="days of history to use (default 88)")
 p.add_argument("--min-flows", type=int, default=10, help="skip services seen fewer times than this (default 10)")
+p.add_argument("--include-blocked", action="store_true", help="also use blocked flows (default: potentially blocked only)")
 p.add_argument("--cross-app-only", action="store_true", help="skip traffic inside the app itself")
 p.add_argument("--workloader", default="workloader.exe" if os.name == "nt" else "workloader",
                help="path to workloader (default: the copy in this folder)")
@@ -64,11 +65,12 @@ def href(key, value):
 with open(path("dst.txt"), "w") as h:
     h.write(f"{href('app', a.app)};{href('env', a.env)}\n")
 
-# 2. Get blocked flows to the app, halving the dates whenever a query hits the limit
-print("2/4 Getting blocked flows to the app (this can take a few minutes)...")
+# 2. Get the flows to the app, halving the dates whenever a query hits the limit
+statuses = ["potentially_blocked"] + (["blocked"] if a.include_blocked else [])
+print(f"2/4 Getting {' and '.join(statuses).replace('_', ' ')} flows to the app (this can take a few minutes)...")
 def flows(start, end):
     rows = export(f"flows_{start}_{end}.csv", "legacy-explorer", "--incl-dst-file", path("dst.txt"),
-                  "--excl-allowed", "--excl-unknown", "--max-results", str(LIMIT),
+                  "--excl-allowed", "--excl-unknown", *([] if a.include_blocked else ["--excl-blocked"]), "--max-results", str(LIMIT),
                   "--start", str(start), "--end", str(end))
     print(f"    {start} to {end}: {len(rows)} records")
     if len(rows) < LIMIT:
@@ -103,7 +105,7 @@ else:
 print("4/4 Building rules...")
 totals = defaultdict(int)
 for r in records:
-    if r["policy_status"] in ("blocked", "potentially_blocked"):
+    if r["policy_status"] in statuses:
         totals[r["src_app_group"], f"{r['port']} {r['protocol']}"] += int(r["num_flows"] or 0)
 sources, skipped = defaultdict(list), []
 for (src, svc), n in sorted(totals.items()):
@@ -138,6 +140,8 @@ write("new_rules.csv", ["ruleset_name", "rule_type", "rule_description", "rule_e
       "dst_resolve_labels_as", "external_data_set", "external_data_reference"], rules)
 write("skipped.csv", ["src_app_group", "dst_app_group", "service", "flows", "reason"], skipped)
 
+if not records:
+    print("\nNo matching flows. Try more --days, or --include-blocked if the app is already enforced.")
 print(f"\n{len(rules)} rules for ruleset '{ruleset}', {len(skipped)} services skipped. Files are in {out}/")
 for r in rules:
     print(f"  {r[2]}: {r[9]}")
